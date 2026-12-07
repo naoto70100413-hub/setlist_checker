@@ -16,6 +16,9 @@ check-setlist/
 python3 check-setlist/scripts/check_setlist.py --input setlist.xlsx --output setlist_checked.xlsx
 ```
 
+検証基準の既定値は `create-setlist` の最新 main（休憩10分以上・5分刻み、掛け持ち間隔40分）。
+旧版の出力を検証する場合は `--break-grid-min 15 --shared-ideal-min 60` を付ける。
+
 詳細は [check-setlist/SKILL.md](check-setlist/SKILL.md) を参照。
 
 ## テスト

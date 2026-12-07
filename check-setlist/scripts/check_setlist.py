@@ -20,6 +20,11 @@ check_setlist.py
 
 使い方:
   python3 check_setlist.py --input generated_setlist.xlsx [--output checked.xlsx]
+      [--break-grid-min 5] [--min-break-min 10] [--shared-ideal-min 40] [--shared-min-min 40]
+
+  基準値の既定は create-setlist の最新 main（休憩10分以上・5分刻み、掛け持ち40分）。
+  過去の版（休憩15分刻み・掛け持ち目安1時間）の出力を検証する場合:
+      --break-grid-min 15 --shared-ideal-min 60
 """
 
 import argparse
@@ -32,11 +37,16 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
 # ── 独立に再実装する定数・ルール（create-setlist/SKILL.md 記載値を一次情報として転記） ──
-IDEAL_SHARED_GAP_SEC = 3600      # 掛け持ち間隔の目安: 1時間
-MIN_SHARED_GAP_SEC = 2400        # 掛け持ち間隔の最低ライン: 40分
 MIN_SIMILARITY_GAP = 2           # 曲・アーティストは最低2組空ける
-MIN_BREAK_MINUTES = 10           # ブロック間休憩の最低時間
 TEAM_INTERVAL_SEC = 30           # チーム間の入退場インターバル
+
+# 生成側のバージョンで変わってきた基準値（コマンドラインで上書き可）。既定は create-setlist 最新 main。
+DEFAULT_RULES = {
+    "break_grid_min": 5,         # 次ブロック開始時刻の刻み幅（分）。旧版は15
+    "min_break_min": 10,         # ブロック間休憩の最低時間（分）
+    "shared_ideal_min": 40,      # 掛け持ち間隔の目安（分）。旧版は60。目安=最低なら「許容」区分なし
+    "shared_min_min": 40,        # 掛け持ち間隔の最低ライン（分）
+}
 
 WARN_FILL_RGB = "FFF2CC"
 NOTE_FILL_RGB = "E8F4FD"
@@ -94,16 +104,17 @@ def set_widths(ws, widths):
 
 # ── 独立再計算ロジック ──────────────────────────────────────────────────
 
-def round_up_15(dt):
-    """次の15分刻み (00/15/30/45分) に切り上げる（SKILL.md記載の仕様を独自実装）。"""
+def round_up(dt, grid_min):
+    """次の grid_min 分刻みに切り上げる（秒があればまず分に切り上げる。SKILL.md記載の仕様を独自実装）。
+    刻みは「真夜中からの分数」で判定するため、60の約数でない刻み幅でも一貫して扱える。"""
     if dt.second > 0 or dt.microsecond > 0:
         dt = dt.replace(second=0, microsecond=0) + timedelta(minutes=1)
-    rem = dt.minute % 15
-    return dt if rem == 0 else dt + timedelta(minutes=(15 - rem))
+    rem = (dt.hour * 60 + dt.minute) % grid_min
+    return dt if rem == 0 else dt + timedelta(minutes=(grid_min - rem))
 
 
-def is_on_15_grid(dt):
-    return dt.second == 0 and dt.microsecond == 0 and dt.minute % 15 == 0
+def is_on_grid(dt, grid_min):
+    return dt.second == 0 and dt.microsecond == 0 and (dt.hour * 60 + dt.minute) % grid_min == 0
 
 
 def block_expected_sizes(n, n_blocks):
@@ -222,6 +233,12 @@ def reinterpret_pref(raw_text):
         if re.match(r"\s*(以降|より後|以後|から|過ぎ|後)", rest):
             return {"type": "after", "time": time_s}
 
+    # 大トリ（全体の最後）→ トリ（ブロック内の最後）の順に判定する（「大トリ」は「トリ」を含むため）
+    if re.search(r"(大トリ|一番最後|全体の最後|全体で最後|本当に最後|最後の最後)", t):
+        return {"type": "show_last"}
+    if re.search(r"(トリ|(部|ブロック)(内|の中)?で?の?最後|(部|ブロック)の最後)", t):
+        return {"type": "block_last"}
+
     m = re.search(r"([1-9一二三四五六七八九])\s*部", t)
     if m:
         raw = m.group(1)
@@ -245,6 +262,8 @@ _LABEL_PATTERNS = [
     (re.compile(r"^(\d{1,2}:\d{2})までに出演希望$"), lambda m: {"type": "before", "time": m.group(1)}),
     (re.compile(r"^(\d{1,2}:\d{2})以降に出演希望$"), lambda m: {"type": "after", "time": m.group(1)}),
     (re.compile(r"^(\d+)部指定希望$"), lambda m: {"type": "block", "block": int(m.group(1))}),
+    (re.compile(r"^トリ希望（ブロック内最後）$"), lambda m: {"type": "block_last"}),
+    (re.compile(r"^大トリ希望（全体最後）$"), lambda m: {"type": "show_last"}),
 ]
 
 
@@ -268,6 +287,8 @@ def pref_label(pref):
         "before": "{}までに出演希望".format(pref.get("time", "?")),
         "after": "{}以降に出演希望".format(pref.get("time", "?")),
         "block": "{}部指定希望".format(pref.get("block", "?")),
+        "block_last": "トリ希望（ブロック内最後）",
+        "show_last": "大トリ希望（全体最後）",
     }.get(t, t)
 
 
@@ -289,10 +310,17 @@ def _deadline_on(day_dt, hhmm):
     return day_dt.replace(hour=t.hour, minute=t.minute, second=0, microsecond=0)
 
 
-def pref_achieved(pref, team, n, event_day):
-    """Sheet1の実データから希望の達成可否を判定する。判定材料がなければ None。"""
+def pref_achieved(pref, team, n, event_day, block_last_orders):
+    """Sheet1の実データから希望の達成可否を判定する。判定材料がなければ None。
+    block_last_orders: Sheet1のブロック内番号から求めた「各ブロックの最後の出演順」の集合。"""
     t = pref["type"]
     i = team["order"] - 1
+    if t == "show_last":
+        return team["order"] == n
+    if t == "block_last":
+        if team["block"] is None:
+            return None
+        return team["order"] in block_last_orders
     if t in ("first", "early"):
         return i < n / 2
     if t in ("second", "late"):
@@ -312,8 +340,13 @@ def pref_achieved(pref, team, n, event_day):
     return None
 
 
-def describe_actual(pref, team, n):
+def describe_actual(pref, team, n, block_sizes):
     t = pref["type"]
+    if t == "show_last":
+        return "出演順 {}/{}".format(team["order"], n)
+    if t == "block_last":
+        return "{}部の{}番目（全{}組）".format(team["block"], team["pos_in_block"],
+                                         block_sizes.get(team["block"], "?"))
     if t in ("first", "second", "early", "late"):
         return "出演順 {}/{}（{}）".format(team["order"], n, "前半" if team["order"] - 1 < n / 2 else "後半")
     if t in ("before", "after") and team["start"] is not None:
@@ -508,21 +541,22 @@ def shared_gap_sec(ta, tb):
     return int((second["start"] - first_end).total_seconds())
 
 
-def judge_shared(gap):
-    if gap >= IDEAL_SHARED_GAP_SEC:
+def judge_shared(gap, rules=DEFAULT_RULES):
+    """目安以上=OK、最低以上=許容、最低未満=要確認。目安=最低なら「許容」は出ない（最新 main の仕様）。"""
+    if gap >= rules["shared_ideal_min"] * 60:
         return "OK"
-    if gap >= MIN_SHARED_GAP_SEC:
-        return "許容(40分以上)"
+    if gap >= rules["shared_min_min"] * 60:
+        return "許容({}分以上)".format(rules["shared_min_min"])
     return "要確認"
 
 
-def check_shared_gaps(by_name, pairs):
+def check_shared_gaps(by_name, pairs, rules=DEFAULT_RULES):
     rows = []
     for pair in pairs:
         a, b = sorted(pair)
         gap = shared_gap_sec(by_name[a], by_name[b])
         rows.append({"a": a, "b": b, "gap_sec": gap,
-                     "judge": judge_shared(gap) if gap is not None else "判定不能"})
+                     "judge": judge_shared(gap, rules) if gap is not None else "判定不能"})
     rows.sort(key=lambda r: (r["a"], r["b"]))
     return rows
 
@@ -539,8 +573,8 @@ def check_similarity(by_name, song_pairs, artist_pairs):
     return rows
 
 
-def check_blocks(teams):
-    """ブロック均等割り・ブロック間休憩(15分丸め)・チーム間30秒インターバルを再検証する。
+def check_blocks(teams, rules=DEFAULT_RULES):
+    """ブロック均等割り・ブロック間休憩(最低時間・刻み丸め)・チーム間30秒インターバルを再検証する。
     戻り値: [{"category", "severity"("違反"/"参考"), "detail"}]
     """
     issues = []
@@ -565,26 +599,27 @@ def check_blocks(teams):
         prev_end = prev_last["start"] + timedelta(seconds=prev_last["dur_sec"])
         actual = cur_first["start"]
         break_min = (actual - prev_end).total_seconds() / 60
-        # 仕様の解釈は2通りあり得る: 休憩10分を「出演終了」から数えるか、
-        # 「出演終了+入退場30秒」から数えるか。どちらで丸めても正しいとみなす。
-        earliest = round_up_15(prev_end + timedelta(minutes=MIN_BREAK_MINUTES))
-        latest = round_up_15(prev_end + timedelta(seconds=TEAM_INTERVAL_SEC, minutes=MIN_BREAK_MINUTES))
-        if not is_on_15_grid(actual):
+        # 仕様の解釈は2通りあり得る: 最低休憩を「出演終了」から数えるか、
+        # 「出演終了+入退場30秒」から数えるか（生成側は後者）。どちらで丸めても正しいとみなす。
+        grid, min_break = rules["break_grid_min"], rules["min_break_min"]
+        earliest = round_up(prev_end + timedelta(minutes=min_break), grid)
+        latest = round_up(prev_end + timedelta(seconds=TEAM_INTERVAL_SEC, minutes=min_break), grid)
+        if not is_on_grid(actual, grid):
             issues.append({"category": "ブロック間休憩", "severity": "違反",
-                           "detail": "{}: 次ブロック開始 {} が15分刻み(00/15/30/45分)になっていません".format(
-                               label, fmt_hms(actual))})
-        if break_min < MIN_BREAK_MINUTES - 1e-9:
+                           "detail": "{}: 次ブロック開始 {} が{}分刻みになっていません".format(
+                               label, fmt_hms(actual), grid)})
+        if break_min < min_break - 1e-9:
             issues.append({"category": "ブロック間休憩", "severity": "違反",
                            "detail": "{}: 休憩が{:.1f}分しかなく最低{}分を下回っています（前ブロック終了 {} → 次ブロック開始 {}）".format(
-                               label, break_min, MIN_BREAK_MINUTES, fmt_hms(prev_end), fmt_hms(actual))})
+                               label, break_min, min_break, fmt_hms(prev_end), fmt_hms(actual))})
         elif actual > latest:
             issues.append({"category": "ブロック間休憩", "severity": "違反",
-                           "detail": "{}: 次ブロック開始 {} が、休憩10分＋15分丸めで決まる時刻 {} より遅く、休憩が長すぎます（{:.1f}分）".format(
-                               label, fmt_hms(actual), fmt_hms(latest), break_min)})
+                           "detail": "{}: 次ブロック開始 {} が、休憩{}分＋{}分刻みの切り上げで決まる時刻 {} より遅く、休憩が長すぎます（{:.1f}分）".format(
+                               label, fmt_hms(actual), min_break, grid, fmt_hms(latest), break_min)})
         elif actual == latest and latest != earliest:
             issues.append({"category": "ブロック間休憩", "severity": "参考",
-                           "detail": "{}: 休憩10分を出演終了 {} から数えれば {} 開始にできますが、入退場30秒を足して丸めたため {} 開始（休憩{:.1f}分）になっています。仕様どおりの挙動です".format(
-                               label, fmt_hms(prev_end), fmt_hms(earliest), fmt_hms(actual), break_min)})
+                           "detail": "{}: 休憩{}分を出演終了 {} から数えれば {} 開始にできますが、入退場30秒を足して切り上げたため {} 開始（休憩{:.1f}分）になっています。生成側の仕様どおりの挙動です".format(
+                               label, min_break, fmt_hms(prev_end), fmt_hms(earliest), fmt_hms(actual), break_min)})
 
     for b in block_nums:
         members = sorted(blocks[b], key=lambda t: t["order"])
@@ -603,6 +638,15 @@ def check_blocks(teams):
 def check_preferences(teams, by_name, pref4_rows):
     """希望時間帯を「達成判定」「解釈の検証」の2層で再検証する。"""
     n = len(teams)
+    last_in_block = {}
+    for t in teams:
+        if t["block"] is not None:
+            last_in_block[t["block"]] = max(last_in_block.get(t["block"], 0), t["order"])
+    block_last_orders = set(last_in_block.values())
+    block_sizes = {}
+    for t in teams:
+        if t["block"] is not None:
+            block_sizes[t["block"]] = block_sizes.get(t["block"], 0) + 1
     event_day = teams[0]["start"] if teams and teams[0]["start"] is not None else datetime(2000, 1, 1)
     rows = []
     for name, info in pref4_rows.items():
@@ -624,8 +668,8 @@ def check_preferences(teams, by_name, pref4_rows):
         if gen_pref is None:
             row["manual_notes"].append("生成側の解釈ラベル「{}」を読み取れないため独自解釈で判定".format(label))
         if basis is not None:
-            ok = pref_achieved(basis, team, n, event_day)
-            row["actual"] = describe_actual(basis, team, n)
+            ok = pref_achieved(basis, team, n, event_day, block_last_orders)
+            row["actual"] = describe_actual(basis, team, n, block_sizes)
             row["judge"] = "判定不能" if ok is None else ("OK" if ok else "要確認")
 
         if our_pref is None:
@@ -634,7 +678,7 @@ def check_preferences(teams, by_name, pref4_rows):
             row["interp"] = "一致" if gen_pref is not None else "-"
         else:
             row["interp"] = "要手動確認(解釈が異なる)"
-            alt = pref_achieved(our_pref, team, n, event_day)
+            alt = pref_achieved(our_pref, team, n, event_day, block_last_orders)
             if alt is not None and row["judge"] in ("OK", "要確認") and (alt != (row["judge"] == "OK")):
                 row["manual_notes"].append("独自解釈（{}）で判定すると{}になります".format(
                     pref_label(our_pref), "OK" if alt else "未達"))
@@ -657,13 +701,13 @@ def check_preferences(teams, by_name, pref4_rows):
 
 # ── 備考欄・背景色の整合性 ───────────────────────────────────────────────
 
-# カテゴリ → (備考欄の先頭キーワード, 重要度)
+# カテゴリ → (備考欄の先頭キーワード（生成側の版による表記違いを列挙）, 重要度)
 REMARK_CATEGORIES = {
-    "掛け持ち間隔不足": ("掛け持ち間隔不足", "warn"),
-    "掛け持ち間隔目安未達": ("掛け持ち間隔が目安未達", "note"),
-    "曲の連続": ("曲の連続", "warn"),
-    "アーティストの連続": ("アーティストの連続", "warn"),
-    "希望時間帯未達": ("希望時間帯未達", "note"),
+    "掛け持ち間隔不足": (("掛け持ち間隔不足",), "warn"),
+    "掛け持ち間隔目安未達": (("掛け持ち間隔が基本目標未達", "掛け持ち間隔が目安未達"), "note"),
+    "曲の連続": (("曲の連続",), "warn"),
+    "アーティストの連続": (("アーティストの連続",), "warn"),
+    "希望時間帯未達": (("希望時間帯未達",), "note"),
 }
 
 
@@ -673,7 +717,8 @@ def build_expected_remarks(teams, shared_rows, similarity_rows, pref_rows):
     expected = {t["name"]: set() for t in teams}
     skip_pref = set()
     for r in shared_rows:
-        cat = {"要確認": "掛け持ち間隔不足", "許容(40分以上)": "掛け持ち間隔目安未達"}.get(r["judge"])
+        cat = ("掛け持ち間隔不足" if r["judge"] == "要確認"
+               else "掛け持ち間隔目安未達" if r["judge"].startswith("許容") else None)
         if cat:
             expected[r["a"]].add((cat, r["b"]))
             expected[r["b"]].add((cat, r["a"]))
@@ -697,14 +742,16 @@ def parse_remark_segments(remark_text, other_names):
     どのカテゴリにも当てはまらない断片のリストを返す。"""
     found, unknown = set(), []
     for seg in [s.strip() for s in remark_text.split("; ") if s.strip()]:
-        cat = next((c for c, (kw, _) in REMARK_CATEGORIES.items() if seg.startswith(kw)), None)
-        if cat is None:
+        hit = next(((c, kw) for c, (kws, _) in REMARK_CATEGORIES.items() for kw in kws
+                    if seg.startswith(kw)), None)
+        if hit is None:
             unknown.append(seg)
             continue
+        cat, kw = hit
         if cat == "希望時間帯未達":
             found.add((cat, None))
             continue
-        body = seg[len(REMARK_CATEGORIES[cat][0]):].lstrip(":： ")
+        body = seg[len(kw):].lstrip(":： ")
         partner = None
         # 最長一致で相手チーム名を特定（チーム名の部分一致による取り違えを避ける）
         for nm in sorted(other_names, key=len, reverse=True):
@@ -934,8 +981,13 @@ def write_anomaly_sheet(wb, anomalies):
 
 # ── メイン ──────────────────────────────────────────────────────────────
 
-def run(input_path, output_path=None):
+def run(input_path, output_path=None, rules=None):
     """検証を実行してレポートを保存し、(出力パス, stats, flags, manual_review) を返す。"""
+    rules = dict(DEFAULT_RULES, **(rules or {}))
+    if rules["shared_ideal_min"] < rules["shared_min_min"]:
+        raise SystemExit("--shared-ideal-min は --shared-min-min 以上にしてください")
+    if rules["break_grid_min"] <= 0 or rules["min_break_min"] < 0:
+        raise SystemExit("--break-grid-min は1以上、--min-break-min は0以上にしてください")
     wb = load_workbook(input_path, data_only=False)
     if SHEET_SETLIST not in wb.sheetnames:
         raise SystemExit("入力ファイルに「{}」シートが見つかりません。create-setlist の出力形式ではない可能性があります。".format(
@@ -953,10 +1005,10 @@ def run(input_path, output_path=None):
     for name, other in unresolved:
         anomalies.append((name, "違反", "掛け持ち先「{}」がセットリスト内のどのチーム名とも一致しません（表記ゆれ・出演取り消しの疑い）。このペアは間隔チェックできません".format(other)))
 
-    shared_rows = check_shared_gaps(by_name, shared_pairs)
+    shared_rows = check_shared_gaps(by_name, shared_pairs, rules)
     similarity_rows = check_similarity(by_name, build_similarity_pairs(teams, "song"),
                                        build_similarity_pairs(teams, "artist"))
-    block_issues = check_blocks(teams)
+    block_issues = check_blocks(teams, rules)
     pref_rows = check_preferences(teams, by_name, read_self_report_sheet4(wb))
     for r in pref_rows:
         if r["name"] not in by_name:
@@ -973,10 +1025,14 @@ def run(input_path, output_path=None):
             del wb[name]
 
     stats = [
+        ("検証基準: ブロック間休憩", "最低{}分・{}分刻み".format(rules["min_break_min"], rules["break_grid_min"]), False),
+        ("検証基準: 掛け持ち間隔", "目安{}分・最低{}分".format(rules["shared_ideal_min"], rules["shared_min_min"]), False),
         ("チーム数", len(teams), False),
         ("掛け持ちペア数", len(shared_pairs), False),
-        ("掛け持ち間隔: 違反(要確認, 40分未満)", sum(r["judge"] == "要確認" for r in shared_rows), True),
-        ("掛け持ち間隔: 許容(40分以上1時間未満)", sum(r["judge"] == "許容(40分以上)" for r in shared_rows), False),
+        ("掛け持ち間隔: 違反(要確認, {}分未満)".format(rules["shared_min_min"]),
+         sum(r["judge"] == "要確認" for r in shared_rows), True),
+        ("掛け持ち間隔: 許容({}分以上{}分未満)".format(rules["shared_min_min"], rules["shared_ideal_min"]),
+         sum(r["judge"].startswith("許容") for r in shared_rows), False),
         ("曲・アーティスト連続: 違反(要確認)", sum(r["judge"] == "要確認" for r in similarity_rows), True),
         ("希望時間帯: 未達(要確認・ソフト制約)", sum(r["judge"] == "要確認" for r in pref_rows), False),
         ("ブロック構成・休憩・インターバル: 違反", sum(i["severity"] == "違反" for i in block_issues), True),
@@ -999,7 +1055,7 @@ def run(input_path, output_path=None):
 
     out_path = output_path or re.sub(r"\.xlsx$", "", input_path) + "_checked.xlsx"
     wb.save(out_path)
-    flags = sum(v for _, v, counted in stats if counted)
+    flags = sum(v for _, v, counted in stats if counted)  # 計上対象はすべて件数（int）
     manual = stats[-1][1]
     return out_path, stats, flags, manual
 
@@ -1008,9 +1064,19 @@ def main():
     ap = argparse.ArgumentParser(description="create-setlistが生成したセットリストを独立実装で再検証する")
     ap.add_argument("--input", required=True, help="検証対象のセットリストExcel（create-setlist出力）")
     ap.add_argument("--output", help="検証結果を追記したExcelの出力先（省略時は <input>_checked.xlsx）")
+    ap.add_argument("--break-grid-min", type=int, default=DEFAULT_RULES["break_grid_min"],
+                    help="次ブロック開始時刻の刻み幅（分）。既定5（最新main）。旧版の出力は15")
+    ap.add_argument("--min-break-min", type=int, default=DEFAULT_RULES["min_break_min"],
+                    help="ブロック間休憩の最低時間（分）。既定10")
+    ap.add_argument("--shared-ideal-min", type=int, default=DEFAULT_RULES["shared_ideal_min"],
+                    help="掛け持ち間隔の目安（分）。既定40（最新main）。旧版の出力は60")
+    ap.add_argument("--shared-min-min", type=int, default=DEFAULT_RULES["shared_min_min"],
+                    help="掛け持ち間隔の最低ライン（分）。既定40")
     args = ap.parse_args()
 
-    out_path, stats, flags, manual = run(args.input, args.output)
+    rules = {"break_grid_min": args.break_grid_min, "min_break_min": args.min_break_min,
+             "shared_ideal_min": args.shared_ideal_min, "shared_min_min": args.shared_min_min}
+    out_path, stats, flags, manual = run(args.input, args.output, rules)
     print("独立検証が完了しました: {}".format(out_path))
     for label, value, counted in stats:
         print("  {}: {}{}".format(label, value, " *" if counted and value else ""))

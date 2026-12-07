@@ -23,7 +23,7 @@ HEAD = ["出演順", "ブロック内番号", "出演開始時間", "チーム�
         "出演時間", "入りはけ時間", "掛け持ちチーム1", "掛け持ちチーム2", "備考"]
 
 
-def schedule(durs, n_blocks, start="13:00"):
+def schedule(durs, n_blocks, start="13:00", grid=5):
     """仕様どおりの開始時刻を計算する（テスト用の素朴な実装）。"""
     n = len(durs)
     base, extra = divmod(n, n_blocks)
@@ -32,7 +32,7 @@ def schedule(durs, n_blocks, start="13:00"):
     out, i = [], 0
     for b, size in enumerate(sizes):
         if b > 0:
-            cur = cs.round_up_15(cur + timedelta(minutes=10))  # cur は「前の終了+30秒」
+            cur = cs.round_up(cur + timedelta(minutes=10), grid)  # cur は「前の終了+30秒」
         for k in range(size):
             out.append((b + 1, k + 1, cur))
             cur = cur + timedelta(seconds=durs[i] + 30)
@@ -49,12 +49,12 @@ def make_teams(n=8):
              "dur": 240, "shared": [], "remark": "", "fill": None} for i in range(n)]
 
 
-def build(path, teams, n_blocks=4, start="13:00", sheet2=None, sheet3=None, sheet4=None, times=None):
+def build(path, teams, n_blocks=4, start="13:00", sheet2=None, sheet3=None, sheet4=None, times=None, grid=5):
     wb = Workbook()
     ws = wb.active
     ws.title = "セットリスト"
     ws.append(HEAD)
-    sched = schedule([t["dur"] for t in teams], n_blocks, start)
+    sched = schedule([t["dur"] for t in teams], n_blocks, start, grid)
     prev_block = 1
     for i, (t, (b, k, st)) in enumerate(zip(teams, sched)):
         if b != prev_block:
@@ -91,10 +91,10 @@ def build(path, teams, n_blocks=4, start="13:00", sheet2=None, sheet3=None, shee
     return sched
 
 
-def run(tmp_path, **kw):
+def run(tmp_path, rules=None, **kw):
     p = str(tmp_path / "in.xlsx")
     build(p, **kw)
-    out, stats, flags, manual = cs.run(p, str(tmp_path / "out.xlsx"))
+    out, stats, flags, manual = cs.run(p, str(tmp_path / "out.xlsx"), rules)
     return dict((label, v) for label, v, _ in stats), flags, manual, load_workbook(out)
 
 
@@ -117,7 +117,7 @@ def test_shared_pair_ok_and_self_report_matches(tmp_path):
     sched = build(p, teams=teams)
     gap = int((sched[7][2] - (sched[0][2] + timedelta(seconds=240))).total_seconds())
     judge = cs.judge_shared(gap)
-    if judge == "許容(40分以上)":
+    if judge.startswith("許容"):
         teams[0]["remark"] = "掛け持ち間隔が目安未達: T8との間隔が{}（…）".format(timedelta(seconds=gap))
         teams[7]["remark"] = "掛け持ち間隔が目安未達: T1との間隔が{}（…）".format(timedelta(seconds=gap))
         teams[0]["fill"] = teams[7]["fill"] = NOTE
@@ -214,7 +214,7 @@ def test_break_off_grid_and_interval_errors(tmp_path):
 
 
 def test_break_counted_from_end_plus_interval_is_not_violation(tmp_path):
-    # 1組目が13:19:45に終わる → 終了+10分=13:29:45(→13:30) / 終了+30秒+10分=13:30:15(→13:45)
+    # 1組目が13:19:45に終わる → 終了+10分=13:29:45(→13:30) / 終了+30秒+10分=13:30:15(→13:35)
     teams = make_teams(4)
     teams[0]["dur"] = 1185
     stats, flags, _, _ = run(tmp_path, teams=teams)
@@ -346,3 +346,111 @@ def test_missing_sheet3_with_pairs_is_flagged(tmp_path):
     stats, flags, _, wb = run(tmp_path, teams=teams)
     assert stats["Sheet3(曲/アーティスト自己申告)との食い違い"] == 1
     assert rows(wb, "DC_曲アーティスト")[0][5] == "(Sheet3なし)"
+
+
+def pick_partner_40_60(tmp_path, teams):
+    """T1 との間隔が40分以上60分未満になる相手の添字と間隔(秒)を返す。"""
+    sched = build(str(tmp_path / "probe.xlsx"), teams=teams)
+    t1_end = sched[0][2] + timedelta(seconds=teams[0]["dur"])
+    for k in range(1, len(teams)):
+        gap = int((sched[k][2] - t1_end).total_seconds())
+        if 2400 <= gap < 3600:
+            return k, gap
+    raise AssertionError("40〜60分の相手が見つからない")
+
+
+# ── 生成側の版による基準値の違い ─────────────────────────
+
+def test_break_on_5min_grid_is_ok_by_default(tmp_path):
+    # 既定（最新main）は5分刻み。13:40 のような開始は正しい
+    teams = make_teams()
+    stats, flags, _, wb = run(tmp_path, teams=teams)
+    starts = [r[2] for r in load_workbook(str(tmp_path / "in.xlsx"))["セットリスト"].iter_rows(
+        min_row=2, values_only=True) if isinstance(r[0], int)]
+    assert any(int(t[3:5]) % 15 != 0 for t in starts[2::2])  # 15分刻みでない開始を含むデータであること
+    assert flags == 0
+
+
+def test_old_rules_15min_grid(tmp_path):
+    teams = make_teams()
+    # 5分刻みで作ったセットリストを旧基準(15分刻み)で検証すると違反になる
+    stats, _, _, _ = run(tmp_path, teams=teams, rules={"break_grid_min": 15})
+    assert stats["ブロック構成・休憩・インターバル: 違反"] >= 1
+    # 旧基準で作ったものを旧基準で検証すると問題なし
+    stats, flags, _, _ = run(tmp_path, teams=teams, grid=15, rules={"break_grid_min": 15})
+    assert flags == 0
+
+
+def test_shared_40_to_60_min_is_ok_by_default_but_note_with_old_rules(tmp_path):
+    teams = make_teams(16)
+    k, gap = pick_partner_40_60(tmp_path, teams)
+    pk = teams[k]["name"]
+    teams[0]["shared"] = [pk]
+    gap_s = str(timedelta(seconds=gap))
+    # 最新main: 40分以上はOK、備考なし
+    stats, flags, _, _ = run(tmp_path, teams=teams, sheet2=[["T1", pk, gap_s, "40分", "OK"]])
+    assert flags == 0
+    # 旧基準(目安1時間): 許容。旧版の生成側は備考に「目安未達」を書いていた
+    teams[0]["remark"] = "掛け持ち間隔が目安未達: {}との間隔が{}（最低40分は確保、目安1時間には未達）".format(pk, gap_s)
+    teams[k]["remark"] = "掛け持ち間隔が目安未達: T1との間隔が{}（最低40分は確保、目安1時間には未達）".format(gap_s)
+    teams[0]["fill"] = teams[k]["fill"] = NOTE
+    stats, flags, _, _ = run(tmp_path, teams=teams, rules={"shared_ideal_min": 60},
+                             sheet2=[["T1", pk, gap_s, "1時間 / 40分", "許容(40分以上)"]])
+    assert flags == 0
+    assert stats["掛け持ち間隔: 許容(40分以上60分未満)"] == 1
+
+
+def test_new_remark_wording_for_shared_note_is_recognized(tmp_path):
+    teams = make_teams(16)
+    k, gap = pick_partner_40_60(tmp_path, teams)
+    pk = teams[k]["name"]
+    teams[0]["shared"] = [pk]
+    teams[0]["remark"] = "掛け持ち間隔が基本目標未達: {}との間隔が{}".format(pk, timedelta(seconds=gap))
+    teams[k]["remark"] = "掛け持ち間隔が基本目標未達: T1との間隔が{}".format(timedelta(seconds=gap))
+    teams[0]["fill"] = teams[k]["fill"] = NOTE
+    stats, flags, _, _ = run(tmp_path, teams=teams, rules={"shared_ideal_min": 60})
+    assert stats["備考欄/背景色の食い違い(チーム数)"] == 0
+
+
+# ── トリ・大トリ ───────────────────────────────────────
+
+def test_block_last_and_show_last(tmp_path):
+    teams = make_teams(10)  # 4ブロック: 3,3,2,2 → ブロック最後は出演順 3,6,8,10
+    teams[4]["remark"] = "希望時間帯未達（原文:「トリがいい」）: 2部の2番目（ブロック内トリにならず）"
+    teams[4]["fill"] = NOTE
+    teams[8]["remark"] = "希望時間帯未達（原文:「大トリがやりたい」）: 出演順9/10（大トリにならず）"
+    teams[8]["fill"] = NOTE
+    sheet4 = [
+        ["T3", "ブロックのトリがいい", "トリ希望（ブロック内最後）", "1部の3番目", "OK"],
+        ["T5", "トリがいい", "トリ希望（ブロック内最後）", "2部の2番目", "要確認"],
+        ["T10", "一番最後で", "大トリ希望（全体最後）", "出演順10/10", "OK"],
+        ["T9", "大トリがやりたい", "大トリ希望（全体最後）", "出演順9/10", "要確認"],
+        ["T8", "部内で最後がいい", "トリ希望（ブロック内最後）", "3部の2番目", "OK"],
+    ]
+    stats, flags, manual, wb = run(tmp_path, teams=teams, sheet4=sheet4)
+    r = {x[0]: x for x in rows(wb, "DC_希望時間帯")}
+    assert r["T3"][6] == "OK" and r["T8"][6] == "OK" and r["T10"][6] == "OK"
+    assert r["T5"][6] == "要確認" and r["T9"][6] == "要確認"
+    assert r["T5"][5] == "2部の2番目（全3組）"
+    assert all(x[4] == "一致" for x in r.values())
+    assert flags == 0 and manual == 0
+
+
+def test_block_last_self_report_wrong(tmp_path):
+    teams = make_teams(10)
+    stats, flags, _, _ = run(tmp_path, teams=teams,
+                             sheet4=[["T4", "トリ希望", "トリ希望（ブロック内最後）", "2部の1番目", "OK"]])
+    assert stats["Sheet4(希望時間帯自己申告)との達成判定の食い違い"] == 1
+    assert stats["備考欄/背景色の食い違い(チーム数)"] == 1  # 未達なのに備考なし
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("大トリがやりたい", "show_last"),
+    ("全体の一番最後で", "show_last"),
+    ("ブロックのトリがいい", "block_last"),
+    ("部内で最後がいい", "block_last"),
+    ("トリ希望", "block_last"),
+    ("最後の方でOK", "late"),
+])
+def test_reinterpret_last_types(text, expected):
+    assert cs.reinterpret_pref(text)["type"] == expected
